@@ -164,6 +164,11 @@ affine::affine_task<void, Executor> work() {
 auto task = work().scheduleOn(executor);
 ```
 
+`co_await affine::this_task::yield` suspends a task and resumes it from its
+executor's queue, after the work already queued there. Work that may be
+superseded right after it was started (e.g. a default a caller usually
+replaces at once) can yield first, so that stopping it costs nothing.
+
 Call `task.request_stop()` to request cancellation. Awaitables opt in by
 observing the token. If an operation completes with stop, `sync_wait()` throws
 `affine::operation_cancelled`; use stdexec's `stopped_as_optional` when stop
