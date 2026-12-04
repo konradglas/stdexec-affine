@@ -82,6 +82,7 @@ public:
                     state->remove_pending(record);
                     auto callback = std::move(record->_callback);
                     callback();
+                    state->notify_waiters();
                 }
             });
         } catch (...) {
@@ -215,6 +216,15 @@ private:
             return {};
         }
 
+        // A callback may complete what a joining thread waits for in
+        // run_until(). Completion is not work and does not notify _condition,
+        // so wake the waiters to evaluate their predicate again. Taking the
+        // mutex orders this with a waiter between its check and its wait.
+        void notify_waiters() {
+            { std::lock_guard lock(_mutex); }
+            _condition.notify_all();
+        }
+
         void remove_pending(const std::shared_ptr<callback_record>& record) {
             std::lock_guard lock(_mutex);
             std::erase(_pending, record);
@@ -229,6 +239,7 @@ private:
                     return;
                 auto callback = std::move(record->_callback);
                 callback();
+                notify_waiters();
             }
         }
     };

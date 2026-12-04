@@ -14,8 +14,10 @@
 #endif
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <future>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -451,6 +453,47 @@ TEST_CASE("worker-thread waits block without draining the owner executor") {
     CHECK(executor.accepting());
 
     root.shutdown_and_wait();
+}
+
+affine::affine_task<void, affine::main_thread_executor> two_worker_hops() {
+    co_await worker_awaitable{};
+    co_await worker_awaitable{};
+}
+
+TEST_CASE("a joining thread wakes when the host thread completes the task") {
+    // The host thread and the joining thread both claim dispatched work. When
+    // the host thread runs the last step, completion has to wake the joining
+    // thread, which otherwise waits for work that never comes.
+    host_queue host;
+    std::atomic<bool> stop_host = false;
+    std::thread host_thread([&] {
+        host.pump_until([&] { return stop_host.load(std::memory_order_acquire); });
+    });
+    affine::main_thread_executor executor(
+        host_thread.get_id(),
+        [&](std::function<void()> callback) { host.enqueue(std::move(callback)); });
+    auto root = affine::create_root_scope();
+
+    for (int iteration = 0; iteration < 2000; ++iteration) {
+        auto joined = std::make_shared<std::promise<void>>();
+        auto result = joined->get_future();
+        std::thread([&, joined] {
+            {
+                auto task = affine::spawn(two_worker_hops().scheduleOn(executor), root);
+                task.shutdown_and_wait(true);
+            }
+            joined->set_value();
+        }).detach();
+        // On failure the joining thread stays blocked, and the scope
+        // terminates when the test unwinds.
+        if (result.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+            FAIL("joining thread did not wake in iteration " << iteration);
+    }
+
+    stop_host.store(true, std::memory_order_release);
+    host.enqueue([] {});
+    host_thread.join();
+    root.shutdown_and_wait(true);
 }
 
 TEST_CASE("main thread executor bridges a host dispatch queue") {
