@@ -108,15 +108,11 @@ public:
             throw std::logic_error("main_thread_executor must be pumped on its owner thread");
         // Callbacks may destroy this executor copy.
         auto state = _state;
-        // A joining thread takes over the executor until it is done: the host
-        // thread's dispatches wait for it instead of claiming work. Otherwise
-        // the host thread could run the last step, and the joining thread,
-        // woken for that step and finding it claimed, would wait for work that
-        // never comes. Taking the lock first also waits for a callback the
-        // host thread is running, so the first check sees its effects.
-        std::unique_lock<std::recursive_mutex> execution;
-        if (!state->_is_current())
-            execution = std::unique_lock(state->_execution);
+        // A joining thread and the host thread both claim dispatched work, and
+        // either may run the task's last step, or a plain host callback may
+        // complete it. The waiting below sees that because a task completion
+        // calls wake() (task_state::complete()). The host thread never blocks
+        // here for a joining thread.
         std::function<bool()> done_function = std::forward<Predicate>(done);
         std::function<bool()> predicate = [&state, &done_function] {
             return done_function() || state->has_work();
@@ -131,6 +127,16 @@ public:
                 state->wait_until_work(done_function);
             }
         }
+    }
+
+    // Wakes the threads waiting in run_until() to check their predicate again,
+    // e.g. after something they wait for completed outside a callback of this
+    // executor. Taking the mutex first orders this with a waiter between its
+    // check and its wait.
+    void wake() const noexcept {
+        auto state = _state;
+        { std::lock_guard lock(state->_mutex); }
+        state->_condition.notify_all();
     }
 
     void close() noexcept {
@@ -177,7 +183,6 @@ private:
               _pump(std::move(pump)) {}
 
         // Serializes dispatched callbacks with explicit joining-thread drains.
-        // A joining thread holds it for its whole run_until().
         std::recursive_mutex _execution;
         current_thread_function _is_current;
         dispatch_function _dispatch;

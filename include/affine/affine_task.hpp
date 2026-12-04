@@ -62,6 +62,9 @@ struct task_state {
     std::exception_ptr _error;
     affine::stop_source _stop_source;
     std::optional<affine::stop_callback<std::function<void()>>> _parent_stop_callback;
+    // Wakes threads that wait on the task's executor (run_until()) for this
+    // completion. Set when the executor is bound, before the task starts.
+    std::function<void()> _wake_executor;
 
     void inherit_stop_token(affine::stop_token token) {
         std::lock_guard lock(_mutex);
@@ -73,6 +76,7 @@ struct task_state {
     }
 
     void complete(std::exception_ptr e = {}) noexcept {
+        std::function<void()> wake;
         {
             std::lock_guard lock(_mutex);
             if (_completed)
@@ -81,19 +85,39 @@ struct task_state {
             _status = _error ? completion_status::failed
                              : completion_status::succeeded;
             _completed = true;
+            wake = _wake_executor;
         }
         _completion.notify_all();
+        notify_executor(wake);
     }
 
     void cancel() noexcept {
+        std::function<void()> wake;
         {
             std::lock_guard lock(_mutex);
             if (_completed)
                 return;
             _status = completion_status::cancelled;
             _completed = true;
+            wake = _wake_executor;
         }
         _completion.notify_all();
+        notify_executor(wake);
+    }
+
+    // A thread joining from run_until() waits on the executor, not on
+    // _completion, and the completion may happen anywhere: in an executor
+    // callback on the host thread, or in a plain host callback that resumed the
+    // task. Waking it here covers every path. The copy is taken under the lock:
+    // a joiner that sees _completed may release this state right away.
+    static void notify_executor(const std::function<void()>& wake) noexcept {
+        if (!wake)
+            return;
+        try {
+            wake();
+        } catch (...) {
+            std::terminate();
+        }
     }
 
     bool is_completed() const noexcept {
@@ -493,8 +517,13 @@ private:
 
     void bind_executor(Executor executor, bool explicit_schedule = false) {
         if (_handle) {
-            _handle.promise()._executor.emplace(std::move(executor));
-            _handle.promise()._explicitly_scheduled = explicit_schedule;
+            auto& promise = _handle.promise();
+            if constexpr (requires { executor.wake(); }) {
+                std::lock_guard lock(promise._state->_mutex);
+                promise._state->_wake_executor = [executor]() mutable { executor.wake(); };
+            }
+            promise._executor.emplace(std::move(executor));
+            promise._explicitly_scheduled = explicit_schedule;
         }
     }
 
@@ -637,8 +666,13 @@ private:
 
     void bind_executor(Executor executor, bool explicit_schedule = false) {
         if (_handle) {
-            _handle.promise()._executor.emplace(std::move(executor));
-            _handle.promise()._explicitly_scheduled = explicit_schedule;
+            auto& promise = _handle.promise();
+            if constexpr (requires { executor.wake(); }) {
+                std::lock_guard lock(promise._state->_mutex);
+                promise._state->_wake_executor = [executor]() mutable { executor.wake(); };
+            }
+            promise._executor.emplace(std::move(executor));
+            promise._explicitly_scheduled = explicit_schedule;
         }
     }
 
