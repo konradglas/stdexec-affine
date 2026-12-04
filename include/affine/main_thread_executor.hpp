@@ -82,7 +82,6 @@ public:
                     state->remove_pending(record);
                     auto callback = std::move(record->_callback);
                     callback();
-                    state->notify_waiters();
                 }
             });
         } catch (...) {
@@ -109,6 +108,15 @@ public:
             throw std::logic_error("main_thread_executor must be pumped on its owner thread");
         // Callbacks may destroy this executor copy.
         auto state = _state;
+        // A joining thread takes over the executor until it is done: the host
+        // thread's dispatches wait for it instead of claiming work. Otherwise
+        // the host thread could run the last step, and the joining thread,
+        // woken for that step and finding it claimed, would wait for work that
+        // never comes. Taking the lock first also waits for a callback the
+        // host thread is running, so the first check sees its effects.
+        std::unique_lock<std::recursive_mutex> execution;
+        if (!state->_is_current())
+            execution = std::unique_lock(state->_execution);
         std::function<bool()> done_function = std::forward<Predicate>(done);
         std::function<bool()> predicate = [&state, &done_function] {
             return done_function() || state->has_work();
@@ -169,6 +177,7 @@ private:
               _pump(std::move(pump)) {}
 
         // Serializes dispatched callbacks with explicit joining-thread drains.
+        // A joining thread holds it for its whole run_until().
         std::recursive_mutex _execution;
         current_thread_function _is_current;
         dispatch_function _dispatch;
@@ -216,15 +225,6 @@ private:
             return {};
         }
 
-        // A callback may complete what a joining thread waits for in
-        // run_until(). Completion is not work and does not notify _condition,
-        // so wake the waiters to evaluate their predicate again. Taking the
-        // mutex orders this with a waiter between its check and its wait.
-        void notify_waiters() {
-            { std::lock_guard lock(_mutex); }
-            _condition.notify_all();
-        }
-
         void remove_pending(const std::shared_ptr<callback_record>& record) {
             std::lock_guard lock(_mutex);
             std::erase(_pending, record);
@@ -239,7 +239,6 @@ private:
                     return;
                 auto callback = std::move(record->_callback);
                 callback();
-                notify_waiters();
             }
         }
     };
