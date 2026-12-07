@@ -30,6 +30,12 @@ namespace this_task {
 struct stop_token_t {};
 inline constexpr stop_token_t stop_token{};
 
+// Suspends the task and resumes it later from its executor's queue, after the
+// work already queued there. Stopping the task meanwhile does not resume it
+// early: a waiter that drains the executor runs the queued resume.
+struct yield_t {};
+inline constexpr yield_t yield{};
+
 } // namespace this_task
 
 namespace detail {
@@ -148,6 +154,20 @@ struct stop_token_awaitable {
     bool await_ready() const noexcept { return true; }
     void await_suspend(std::coroutine_handle<>) const noexcept {}
     affine::stop_token await_resume() const noexcept { return _token; }
+};
+
+template<class Executor>
+struct yield_awaitable {
+    Executor _executor;
+
+    bool await_ready() const noexcept { return false; }
+    bool await_suspend(std::coroutine_handle<> handle) {
+        // The resume may run and destroy this awaiter before schedule()
+        // returns. If the executor does not take it, resume right away.
+        auto executor = _executor;
+        return executor.schedule(handle);
+    }
+    void await_resume() const noexcept {}
 };
 
 template<class T>
@@ -774,6 +794,10 @@ struct affine_task<T, Executor>::promise_type : detail::task_promise_base<T> {
             this->_state->_stop_source.get_token()};
     }
 
+    auto await_transform(this_task::yield_t const&) {
+        return detail::yield_awaitable<Executor>{*_executor};
+    }
+
     auto get_env() const noexcept {
         return detail::environment_adapter<promise_type>::make(*this);
     }
@@ -868,6 +892,10 @@ struct affine_task<void, Executor>::promise_type : detail::task_promise_base<voi
     auto await_transform(this_task::stop_token_t const&) noexcept {
         return detail::stop_token_awaitable{
             this->_state->_stop_source.get_token()};
+    }
+
+    auto await_transform(this_task::yield_t const&) {
+        return detail::yield_awaitable<Executor>{*_executor};
     }
 
     auto get_env() const noexcept {

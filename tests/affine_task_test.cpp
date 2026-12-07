@@ -496,6 +496,49 @@ TEST_CASE("a joining thread wakes when the host thread completes the task") {
     root.shutdown_and_wait(true);
 }
 
+TEST_CASE("yield resumes a task from its executor's queue") {
+    host_queue host;
+    affine::main_thread_executor executor(
+        std::this_thread::get_id(),
+        [&](std::function<void()> callback) { host.enqueue(std::move(callback)); });
+
+    int step = 0;
+    auto root = affine::create_root_scope();
+    auto task = affine::spawn(
+        [](affine::main_thread_executor, int& step) -> affine::affine_task<void, affine::main_thread_executor> {
+            step = 1;
+            co_await affine::this_task::yield;
+            step = 2;
+        }(executor, step).scheduleOn(executor),
+        root);
+
+    CHECK(step == 1);
+    host.pump_until([&] { return task.completed(); });
+    CHECK(step == 2);
+    root.shutdown_and_wait();
+}
+
+TEST_CASE("a task stopped while it yields ends without the host queue") {
+    host_queue host;
+    affine::main_thread_executor executor(
+        std::this_thread::get_id(),
+        [&](std::function<void()> callback) { host.enqueue(std::move(callback)); });
+
+    bool stopped = false;
+    auto root = affine::create_root_scope();
+    auto task = affine::spawn(
+        [](affine::main_thread_executor, bool& stopped) -> affine::affine_task<void, affine::main_thread_executor> {
+            co_await affine::this_task::yield;
+            stopped = (co_await affine::this_task::stop_token).stop_requested();
+        }(executor, stopped).scheduleOn(executor),
+        root);
+
+    task.shutdown_and_wait();
+    CHECK(task.completed());
+    CHECK(stopped);
+    root.shutdown_and_wait();
+}
+
 TEST_CASE("main thread executor bridges a host dispatch queue") {
     host_queue host;
     affine::main_thread_executor executor(
