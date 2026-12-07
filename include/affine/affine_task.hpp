@@ -81,6 +81,15 @@ struct task_state {
         });
     }
 
+    // Every way a task gets its executor calls this, also the default-constructed one.
+    template<class Executor>
+    void wake_on_completion(const Executor& executor) {
+        if constexpr (requires(Executor& value) { value.wake(); }) {
+            std::lock_guard lock(_mutex);
+            _wake_executor = [executor]() mutable { executor.wake(); };
+        }
+    }
+
     void complete(std::exception_ptr e = {}) noexcept {
         std::function<void()> wake;
         {
@@ -538,10 +547,7 @@ private:
     void bind_executor(Executor executor, bool explicit_schedule = false) {
         if (_handle) {
             auto& promise = _handle.promise();
-            if constexpr (requires { executor.wake(); }) {
-                std::lock_guard lock(promise._state->_mutex);
-                promise._state->_wake_executor = [executor]() mutable { executor.wake(); };
-            }
+            promise._state->wake_on_completion(executor);
             promise._executor.emplace(std::move(executor));
             promise._explicitly_scheduled = explicit_schedule;
         }
@@ -687,10 +693,7 @@ private:
     void bind_executor(Executor executor, bool explicit_schedule = false) {
         if (_handle) {
             auto& promise = _handle.promise();
-            if constexpr (requires { executor.wake(); }) {
-                std::lock_guard lock(promise._state->_mutex);
-                promise._state->_wake_executor = [executor]() mutable { executor.wake(); };
-            }
+            promise._state->wake_on_completion(executor);
             promise._executor.emplace(std::move(executor));
             promise._explicitly_scheduled = explicit_schedule;
         }
@@ -718,7 +721,7 @@ struct affine_task<T, Executor>::promise_type : detail::task_promise_base<T> {
 
     promise_type() {
         if constexpr (std::default_initializable<Executor>)
-            _executor.emplace();
+            this->_state->wake_on_completion(_executor.emplace());
     }
 
     template<class First, class... Rest>
@@ -818,7 +821,7 @@ struct affine_task<void, Executor>::promise_type : detail::task_promise_base<voi
 
     promise_type() {
         if constexpr (std::default_initializable<Executor>)
-            _executor.emplace();
+            this->_state->wake_on_completion(_executor.emplace());
     }
 
     template<class First, class... Rest>
