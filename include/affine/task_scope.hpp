@@ -265,8 +265,9 @@ class task_handle {
             _node->close();
     }
 
-    // Joins this task and its children, pumping only their queues. allowNonOwnerDrain
-    // lets another thread take them over while the owner is blocked.
+    // Joins this task and its children, pumping only their queues.
+    // allowNonOwnerDrain lets another thread join, and run their steps in case
+    // the owner is blocked; see MainThreadLoop::sync_wait.
     void wait(bool allowNonOwnerDrain = false) const {
         if (_node)
             _node->wait(allowNonOwnerDrain);

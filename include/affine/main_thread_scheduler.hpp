@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <stdexec/execution.hpp>
 #include <thread>
@@ -63,7 +64,7 @@ class MainThreadLoop {
                 tail = task;
             }
             if (needsWakeup) {
-                condition.notify_one();
+                condition.notify_all();
                 // Waits on an ancestor drain this domain too.
                 for (auto *ancestor = parent.get(); ancestor;
                      ancestor = ancestor->parent.get())
@@ -82,7 +83,7 @@ class MainThreadLoop {
                 std::lock_guard lock(mutex);
                 childReady = true;
             }
-            condition.notify_one();
+            condition.notify_all();
         }
 
         bool hasWork() {
@@ -169,13 +170,14 @@ class MainThreadLoop {
                 std::lock_guard lock(mutex);
                 finished = true;
             }
-            condition.notify_one();
+            condition.notify_all();
         }
 
         Wakeup wakeup;
         const std::thread::id owner;
         const std::shared_ptr<State> parent;
-        // Serializes owner callbacks, inline scheduling and joining-thread takeover.
+        // Serializes the steps of this queue, whichever thread runs them. Held
+        // while steps run, never while a thread waits for more.
         std::recursive_mutex execution;
         std::mutex mutex;
         std::condition_variable condition;
@@ -189,23 +191,32 @@ class MainThreadLoop {
 
     struct WaitReceiver {
         using receiver_concept = stdexec::receiver_t;
+        State &state;
         std::exception_ptr &error;
         bool &completed;
         bool &done;
 
+        // The owner may run this while another thread waits. That thread can
+        // return and destroy the operation as soon as it sees done, so notify
+        // under the lock.
+        void finish() noexcept {
+            std::lock_guard lock(state.mutex);
+            done = true;
+            state.condition.notify_all();
+        }
         void set_value() noexcept {
             completed = true;
-            done = true;
+            finish();
         }
         void set_stopped() noexcept {
-            done = true;
+            finish();
         }
         template <class Error> void set_error(Error errorValue) noexcept {
             if constexpr (std::is_same_v<Error, std::exception_ptr>)
                 error = std::move(errorValue);
             else
                 error = std::make_exception_ptr(std::move(errorValue));
-            done = true;
+            finish();
         }
         auto get_env() const noexcept {
             return stdexec::env{};
@@ -239,20 +250,28 @@ class MainThreadLoop {
                 void start() noexcept {
                     // Keep State alive even if a consumer completes and deletes us.
                     auto retainedState = state;
-                    if (!alwaysEnqueue &&
+                    std::unique_lock execution(retainedState->execution,
+                                               std::defer_lock);
+                    // If another thread is running this queue's steps, queue
+                    // behind them. Waiting for it here could deadlock: the
+                    // caller may be a step of another queue that the other
+                    // thread is about to run.
+                    const bool runInline =
+                        !alwaysEnqueue &&
                         (std::this_thread::get_id() == retainedState->owner ||
-                         State::current == retainedState.get())) {
-                        std::lock_guard execution(retainedState->execution);
-                        State::CurrentGuard current(*retainedState);
-                        {
-                            std::lock_guard lock(retainedState->mutex);
-                            assert(!retainedState->finished &&
-                                   "Do not admit work after scope completion");
-                        }
-                        this->execute(this);
-                    } else {
+                         State::current == retainedState.get()) &&
+                        execution.try_lock();
+                    if (!runInline) {
                         retainedState->enqueue(this);
+                        return;
                     }
+                    State::CurrentGuard current(*retainedState);
+                    {
+                        std::lock_guard lock(retainedState->mutex);
+                        assert(!retainedState->finished &&
+                               "Do not admit work after scope completion");
+                    }
+                    this->execute(this);
                 }
 
                 std::shared_ptr<State> state;
@@ -326,11 +345,15 @@ class MainThreadLoop {
         state->finish();
     }
 
-    // Reusable void-sender wait. Explicit takeover requires exclusive ownership
-    // of user state: continuations may run on this thread instead of the owner.
+    // Reusable void-sender wait. allowNonOwnerDrain lets another thread wait
+    // and run steps, so that the wait also ends while the owner is blocked. An
+    // owner that is not blocked goes on running steps too; they never overlap
+    // within a queue, but the caller has to make sure that nothing else on the
+    // owner uses the tasks' state.
     template <class Sender>
     bool sync_wait(Sender &&sender, bool allowNonOwnerDrain = false) {
-        State::PumpGuard guard(*state, allowNonOwnerDrain);
+        std::optional<State::PumpGuard> guard;
+        guard.emplace(*state, allowNonOwnerDrain);
         {
             std::lock_guard lock(state->mutex);
             if (state->finished)
@@ -338,20 +361,26 @@ class MainThreadLoop {
         }
         std::exception_ptr error;
         bool completed = false;
-        bool done = false;
+        bool done = false; // Protected by state->mutex.
         auto operation = stdexec::connect(
             stdexec::continues_on(
                 stdexec::starts_on(get_scheduler(), std::forward<Sender>(sender)),
                 get_enqueue_scheduler()),
-            WaitReceiver{error, completed, done});
+            WaitReceiver{*state, error, completed, done});
         stdexec::start(operation);
-        while (!done) {
+        for (;;) {
             state->executeTree();
-            if (done)
-                break;
-            std::unique_lock lock(state->mutex);
-            state->condition.wait(
-                lock, [&] { return state->head != nullptr || state->childReady; });
+            // Let the owner run steps while this thread waits.
+            guard.reset();
+            {
+                std::unique_lock lock(state->mutex);
+                state->condition.wait(lock, [&] {
+                    return done || state->head != nullptr || state->childReady;
+                });
+                if (done)
+                    break;
+            }
+            guard.emplace(*state, allowNonOwnerDrain);
         }
         if (error)
             std::rethrow_exception(error);
