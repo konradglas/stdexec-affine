@@ -34,7 +34,7 @@ option(STDEXEC_AFFINE_BUILD_TESTS "Build the tests" ${BUILD_TESTING})
 option(STDEXEC_AFFINE_BUILD_EXAMPLES "Build the examples" ${STDEXEC_AFFINE_BUILD_TESTS})
 
 if(STDEXEC_AFFINE_BUILD_TESTS)
-  foreach(test task_scope round_trip nested)
+  foreach(test task_scope join round_trip nested)
     add_executable(stdexec_affine_${test}_test tests/${test}_test.cpp)
     target_link_libraries(stdexec_affine_${test}_test PRIVATE stdexec_affine::affine)
     target_include_directories(stdexec_affine_${test}_test PRIVATE tests)
