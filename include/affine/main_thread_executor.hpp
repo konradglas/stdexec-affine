@@ -108,6 +108,11 @@ public:
             throw std::logic_error("main_thread_executor must be pumped on its owner thread");
         // Callbacks may destroy this executor copy.
         auto state = _state;
+        // A joining thread and the host thread both claim dispatched work, and
+        // either may run the task's last step, or a plain host callback may
+        // complete it. The waiting below sees that because a task completion
+        // calls wake() (task_state::complete()). The host thread never blocks
+        // here for a joining thread.
         std::function<bool()> done_function = std::forward<Predicate>(done);
         std::function<bool()> predicate = [&state, &done_function] {
             return done_function() || state->has_work();
@@ -122,6 +127,16 @@ public:
                 state->wait_until_work(done_function);
             }
         }
+    }
+
+    // Wakes the threads waiting in run_until() to check their predicate again,
+    // e.g. after something they wait for completed outside a callback of this
+    // executor. Taking the mutex first orders this with a waiter between its
+    // check and its wait.
+    void wake() const noexcept {
+        auto state = _state;
+        { std::lock_guard lock(state->_mutex); }
+        state->_condition.notify_all();
     }
 
     void close() noexcept {
