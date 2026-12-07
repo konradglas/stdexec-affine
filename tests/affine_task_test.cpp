@@ -931,3 +931,60 @@ TEST_CASE("a joining thread wakes when a plain host-thread callback completes th
     host_thread.join();
     root.shutdown_and_wait(true);
 }
+
+namespace {
+// Default-constructed for every task, as vsl::async::MainThreadExecutor is: tasks are spawned without scheduleOn().
+struct default_executor {
+    static inline host_queue* host = nullptr;
+    static inline std::thread::id owner;
+    affine::main_thread_executor executor{ owner, [](std::function<void()> callback) { host->enqueue(std::move(callback)); } };
+
+    bool is_current_thread() const noexcept { return executor.is_current_thread(); }
+    bool schedule(std::coroutine_handle<> handle) { return executor.schedule(handle); }
+    bool schedule_callback(std::function<void()> callback) { return executor.schedule_callback(std::move(callback)); }
+    void wake() const noexcept { executor.wake(); }
+    void close() noexcept { executor.close(); }
+    void drain(bool allow_non_owner = false) { executor.drain(allow_non_owner); }
+    template<class Predicate>
+    void run_until(Predicate&& done, bool allow_non_owner = false) {
+        executor.run_until(std::forward<Predicate>(done), allow_non_owner);
+    }
+};
+
+affine::affine_task<void, default_executor> two_worker_hops_on_default_executor() {
+    co_await worker_awaitable{};
+    co_await worker_awaitable{};
+}
+} // namespace
+
+TEST_CASE("a joining thread wakes when the task has a default-constructed executor") {
+    host_queue host;
+    std::atomic<bool> stop_host = false;
+    std::thread host_thread([&] {
+        host.pump_until([&] { return stop_host.load(std::memory_order_acquire); });
+    });
+    default_executor::host = &host;
+    default_executor::owner = host_thread.get_id();
+    auto root = affine::create_root_scope();
+
+    for (int iteration = 0; iteration < 2000; ++iteration) {
+        auto joined = std::make_shared<std::promise<void>>();
+        auto result = joined->get_future();
+        std::thread([&, joined] {
+            {
+                auto task = affine::spawn(two_worker_hops_on_default_executor(), root);
+                task.shutdown_and_wait(true);
+            }
+            joined->set_value();
+        }).detach();
+        // On failure the joining thread stays blocked, and the scope
+        // terminates when the test unwinds.
+        if (result.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+            FAIL("joining thread did not wake in iteration " << iteration);
+    }
+
+    stop_host.store(true, std::memory_order_release);
+    host.enqueue([] {});
+    host_thread.join();
+    root.shutdown_and_wait(true);
+}
